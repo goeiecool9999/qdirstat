@@ -11,7 +11,10 @@
 #include <fcntl.h>	// AT_ constants (fstatat() flags)
 #include <unistd.h>     // R_OK, X_OK
 
+#include <errno.h>
+
 #include <QMutableListIterator>
+#include <QRunnable>
 #include <QMultiMap>
 
 #include "DirReadJob.h"
@@ -205,46 +208,40 @@ LocalDirReadJob::LocalDirReadJob( DirTree * tree,
 }
 
 
-LocalDirReadJob::~LocalDirReadJob()
+namespace
 {
-    // NOP
+    class ListingTask: public QRunnable
+    {
+    public:
+	ListingTask( const QSharedPointer<DirListing> & listing,
+		     DirReadJobQueue * queue ):
+	    _listing( listing ), _queue( queue )
+	    {}
+
+	void run() Q_DECL_OVERRIDE
+	{
+	    _listing->read();
+	    QMetaObject::invokeMethod( _queue, "listingDone", Qt::QueuedConnection );
+	}
+
+    private:
+	QSharedPointer<DirListing> _listing;
+	DirReadJobQueue *	   _queue;
+    };
 }
 
 
-void LocalDirReadJob::startReading()
+void DirListing::read()
 {
-    struct dirent * entry;
-    struct stat	    statInfo;
-    QString	    defaultCacheName = DEFAULT_CACHE_NAME;
-    DIR *	    diskDir;
+    DIR * diskDir = 0;
 
-    // logDebug() << _dir << endl;
+    if ( access( _path.toUtf8(), X_OK | R_OK ) != 0 )
+	status = PermissionDenied;
+    else if ( ! ( diskDir = ::opendir( _path.toUtf8() ) ) )
+	status = OpenFailed;
 
-    bool ok = true;
-
-    if ( access( _dirName.toUtf8(), X_OK | R_OK ) != 0 )
+    if ( diskDir )
     {
-	ok = false;
-	logWarning() << "No permission to read directory " << _dirName << endl;
-	finishReading( _dir, DirPermissionDenied );
-    }
-
-    if ( ok )
-    {
-	diskDir = ::opendir( _dirName.toUtf8() );
-
-	if ( ! diskDir )
-	{
-	    logWarning() << "opendir(" << _dirName << ") failed" << endl;
-	    ok = false;
-	    // opendir() doesn't set 'errno' according to POSIX	 :-(
-	    finishReading( _dir, DirError );
-	}
-    }
-
-    if ( ok )
-    {
-	_dir->setReadState( DirReading );
 	int dirFd = dirfd( diskDir );
 	int flags = AT_SYMLINK_NOFOLLOW;
 
@@ -253,8 +250,10 @@ void LocalDirReadJob::startReading()
 #endif
 
 	QMultiMap<ino_t, QString> entryMap;
+	struct dirent * entry;
 
-	while ( ( entry = readdir( diskDir ) ) )
+	while ( ! _cancelled.load( std::memory_order_relaxed ) &&
+		( entry = readdir( diskDir ) ) )
 	{
 	    QString entryName = QString::fromUtf8( entry->d_name );
 
@@ -275,9 +274,88 @@ void LocalDirReadJob::startReading()
 	// multiple hard links in the same directory, a QMap would store only
 	// one of them, all others would go missing in the DirTree.
 
-	foreach ( QString entryName, entryMap )
+	entries.reserve( entryMap.size() );
+
+	for ( const QString & entryName : entryMap )
 	{
-	    if ( fstatat( dirFd, entryName.toUtf8(), &statInfo, flags ) == 0 )	// OK?
+	    if ( _cancelled.load( std::memory_order_relaxed ) )
+		break;
+
+	    DirListingEntry e;
+	    e.name = entryName;
+	    e.statErrno = fstatat( dirFd, entryName.toUtf8(), &e.statInfo, flags ) == 0 ? 0 : errno;
+	    entries.push_back( e );
+	}
+
+	closedir( diskDir );
+    }
+
+    _done.store( true, std::memory_order_release );
+}
+
+
+LocalDirReadJob::~LocalDirReadJob()
+{
+    if ( _listing )
+	_listing->cancel();
+}
+
+
+void LocalDirReadJob::prefetch( QThreadPool * pool )
+{
+    if ( _listing || ! _queue )
+	return;
+
+    _listing.reset( new DirListing( _dirName ) );
+    pool->start( new ListingTask( _listing, _queue ) );
+}
+
+
+bool LocalDirReadJob::isReady() const
+{
+    return ! _listing || _listing->isDone();
+}
+
+
+void LocalDirReadJob::startReading()
+{
+    QString	    defaultCacheName = DEFAULT_CACHE_NAME;
+
+    // logDebug() << _dir << endl;
+
+    if ( ! _listing )	// Not prefetched: do it synchronously
+    {
+	_listing.reset( new DirListing( _dirName ) );
+	_listing->read();
+    }
+
+    // Keep the listing alive even if this job is deleted while reading a cache file
+    QSharedPointer<DirListing> listing = _listing;
+    bool ok = true;
+
+    if ( listing->status == DirListing::PermissionDenied )
+    {
+	ok = false;
+	logWarning() << "No permission to read directory " << _dirName << endl;
+	finishReading( _dir, DirPermissionDenied );
+    }
+    else if ( listing->status == DirListing::OpenFailed )
+    {
+	logWarning() << "opendir(" << _dirName << ") failed" << endl;
+	ok = false;
+	finishReading( _dir, DirError );
+    }
+
+    if ( ok )
+    {
+	_dir->setReadState( DirReading );
+
+	for ( const DirListingEntry & listed : listing->entries )
+	{
+	    const QString & entryName = listed.name;
+	    struct stat statInfo = listed.statInfo;
+
+	    if ( listed.statErrno == 0 )	// OK?
 	    {
 		if ( S_ISDIR( statInfo.st_mode ) )	// directory child?
 		{
@@ -341,11 +419,11 @@ void LocalDirReadJob::startReading()
 	    }
 	    else  // lstat() error
 	    {
+		errno = listed.statErrno;
 		handleLstatError( entryName );
 	    }
 	}
 
-	closedir( diskDir );
 	DirReadState readState = DirFinished;
 
 	//
@@ -743,7 +821,11 @@ void CacheReadJob::read()
 
 DirReadJobQueue::DirReadJobQueue()
     : QObject()
+    , _queueDepth( 32 )
+    , _prefetched( 0 )
+    , _waiting( false )
 {
+    _pool.setMaxThreadCount( 4 );
     connect( &_timer, SIGNAL( timeout() ),
 	     this,    SLOT  ( timeSlicedRead() ) );
 }
@@ -752,6 +834,36 @@ DirReadJobQueue::DirReadJobQueue()
 DirReadJobQueue::~DirReadJobQueue()
 {
     clear();
+    _pool.waitForDone();  // Workers still post to this object
+}
+
+
+void DirReadJobQueue::setThreadCount( int threads )
+{
+    _pool.setMaxThreadCount( qMax( 1, threads ) );
+    feedPool();
+}
+
+
+void DirReadJobQueue::setQueueDepth( int depth )
+{
+    _queueDepth = qMax( 1, depth );
+    feedPool();
+}
+
+
+int DirReadJobQueue::queueDepth() const
+{
+    return qMax( _queueDepth, _pool.maxThreadCount() );
+}
+
+
+void DirReadJobQueue::feedPool()
+{
+    int depth = queueDepth();
+
+    while ( _prefetched < depth && _prefetched < _queue.size() )
+	_queue[ _prefetched++ ]->prefetch( &_pool );
 }
 
 
@@ -762,7 +874,9 @@ void DirReadJobQueue::enqueue( DirReadJob * job )
 	_queue.append( job );
 	job->setQueue( this );
 
-	if ( ! _timer.isActive() )
+	feedPool();
+
+	if ( ! _timer.isActive() && ! _waiting )
 	{
 	    // logDebug() << "First job queued" << endl;
 	    emit startingReading();
@@ -775,6 +889,7 @@ void DirReadJobQueue::enqueue( DirReadJob * job )
 DirReadJob * DirReadJobQueue::dequeue()
 {
     DirReadJob * job = _queue.takeFirst();
+    _prefetched = qMax( 0, _prefetched - 1 );
 
     if ( job )
 	job->setQueue( 0 );
@@ -789,6 +904,8 @@ void DirReadJobQueue::clear()
     qDeleteAll( _blocked );
     _queue.clear();
     _blocked.clear();
+    _prefetched = 0;
+    _waiting	= false;
 }
 
 
@@ -817,10 +934,12 @@ void DirReadJobQueue::killAll( DirInfo * subtree, DirReadJob * exceptJob )
 
     QMutableListIterator<DirReadJob *> it( _queue );
     int count = 0;
+    int index = -1;
 
     while ( it.hasNext() )
     {
 	DirReadJob * job = it.next();
+	++index;
 
 	if ( exceptJob && job == exceptJob )
 	{
@@ -834,6 +953,11 @@ void DirReadJobQueue::killAll( DirInfo * subtree, DirReadJob * exceptJob )
 	    ++count;
 	    it.remove();
 	    delete job;
+
+	    if ( index < _prefetched )
+		--_prefetched;
+
+	    --index;
 	}
     }
 
@@ -859,15 +983,51 @@ void DirReadJobQueue::killAll( DirInfo * subtree, DirReadJob * exceptJob )
     }
 
     logDebug() << "Killed " << count << " read jobs for " << subtree << endl;
+
+    feedPool();
+
+    if ( _waiting )		// The head might have changed
+    {
+	_waiting = false;
+	_timer.start( 0 );
+    }
 }
 
 
 void DirReadJobQueue::timeSlicedRead()
 {
     if ( _queue.isEmpty() )
+    {
 	_timer.stop();
-    else
-	_queue.first()->read();
+	return;
+    }
+
+    feedPool();	// Keeping the workers busy has priority over processing results
+
+    DirReadJob * job = _queue.first();
+
+    if ( job->isReady() )
+    {
+	job->read();
+	feedPool();
+    }
+    else	// Nothing to process; sleep until a worker is done
+    {
+	_timer.stop();
+	_waiting = true;
+    }
+}
+
+
+void DirReadJobQueue::listingDone()
+{
+    if ( _waiting )
+    {
+	_waiting = false;
+
+	if ( ! _queue.isEmpty() )
+	    _timer.start( 0 );
+    }
 }
 
 
@@ -877,7 +1037,16 @@ void DirReadJobQueue::jobFinishedNotify( DirReadJob *job )
     {
 	// Get rid of the old (finished) job.
 
-	_queue.removeOne( job );
+	int index = _queue.indexOf( job );
+
+	if ( index >= 0 )
+	{
+	    _queue.removeAt( index );
+
+	    if ( index < _prefetched )
+		--_prefetched;
+	}
+
 	delete job;
     }
 

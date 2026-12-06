@@ -12,6 +12,11 @@
 
 
 #include <QTimer>
+#include <QThreadPool>
+#include <QSharedPointer>
+#include <atomic>
+#include <vector>
+#include <sys/stat.h>
 
 #include "FileInfo.h"
 #include "Logger.h"
@@ -72,6 +77,20 @@ namespace QDirStat
 	 * called yet.
 	 **/
 	virtual void read();
+
+	/**
+	 * Return 'true' if read() can be called without blocking, i.e. any
+	 * background work started by prefetch() has completed. The default
+	 * implementation always returns 'true'.
+	 **/
+	virtual bool isReady() const { return true; }
+
+	/**
+	 * Start any blocking work for this job (such as listing a directory)
+	 * on the specified thread pool. The default implementation does
+	 * nothing. This must never touch the DirTree.
+	 **/
+	virtual void prefetch( QThreadPool * pool ) { Q_UNUSED( pool ); }
 
 	/**
 	 * Returns the corresponding DirInfo item.
@@ -189,6 +208,49 @@ namespace QDirStat
 
 
     /**
+     * One entry of a directory listing: its name and the result of lstat().
+     **/
+    struct DirListingEntry
+    {
+	QString	    name;
+	struct stat statInfo;
+	int	    statErrno;	// 0 if lstat() succeeded
+    };
+
+
+    /**
+     * The result of listing one directory (readdir() plus lstat() for every
+     * entry). This does all the blocking filesystem I/O of a directory read
+     * and is the only thing that is done in worker threads. It does not touch
+     * the DirTree or any other GUI thread data.
+     **/
+    class DirListing
+    {
+    public:
+	enum Status { Ok, PermissionDenied, OpenFailed };
+
+	DirListing( const QString & path ):
+	    status( Ok ), _path( path ), _done( false ), _cancelled( false ) {}
+
+	/**
+	 * Do the blocking work. Can be called from any thread.
+	 **/
+	void read();
+
+	bool isDone() const	{ return _done.load( std::memory_order_acquire ); }
+	void cancel()		{ _cancelled.store( true, std::memory_order_relaxed ); }
+
+	Status status;
+	std::vector<DirListingEntry> entries;
+
+    private:
+	QString		  _path;
+	std::atomic<bool> _done;
+	std::atomic<bool> _cancelled;
+    };
+
+
+    /**
      * Implementation of the abstract DirReadJob class that reads a local
      * directory.
      *
@@ -213,6 +275,21 @@ namespace QDirStat
 	 * Destructor.
 	 **/
 	virtual ~LocalDirReadJob();
+
+	/**
+	 * Start listing the directory in a worker thread.
+	 *
+	 * Inherited and reimplemented from DirReadJob.
+	 **/
+	virtual void prefetch( QThreadPool * pool );
+
+	/**
+	 * Return 'true' if the directory listing is done (or if it was never
+	 * requested, in which case read() will do it synchronously).
+	 *
+	 * Inherited and reimplemented from DirReadJob.
+	 **/
+	virtual bool isReady() const;
 
 	/**
 	 * Obtain information about the URL specified and create a new FileInfo
@@ -325,6 +402,7 @@ namespace QDirStat
 	//
 
 	QString _dirName;
+	QSharedPointer<DirListing> _listing;
 	bool	_applyFileChildExcludeRules;
 	bool	_checkedForNtfs;
 	bool	_isNtfs;
@@ -440,6 +518,21 @@ namespace QDirStat
 	int count() const   { return _queue.count() + _blocked.count(); }
 
 	/**
+	 * Set the number of worker threads that list directories (at least 1).
+	 **/
+	void setThreadCount( int threads );
+	int  threadCount() const { return _pool.maxThreadCount(); }
+
+	/**
+	 * Set the maximum number of directories that may be listed ahead of
+	 * the one the GUI thread is processing: queued in the thread pool,
+	 * being listed, or listed but not processed yet. It is never lower
+	 * than the thread count.
+	 **/
+	void setQueueDepth( int depth );
+	int  queueDepth() const;
+
+	/**
 	 * Check if the queue is empty.
 	 **/
 	bool isEmpty() const { return _queue.isEmpty() && _blocked.isEmpty(); }
@@ -521,12 +614,27 @@ namespace QDirStat
 	 **/
 	void timeSlicedRead();
 
+	/**
+	 * Notification from a worker thread that a directory listing is done.
+	 **/
+	void listingDone();
+
 
     protected:
+
+	/**
+	 * Hand jobs from the head of the queue to the thread pool until the
+	 * queue depth is reached. This has priority over processing results.
+	 **/
+	void feedPool();
 
 	QList<DirReadJob *>  _queue;
 	QList<DirReadJob *>  _blocked;
 	QTimer		     _timer;
+	QThreadPool	     _pool;
+	int		     _queueDepth;
+	int		     _prefetched;  // jobs at the head of _queue already handed to _pool
+	bool		     _waiting;	   // head job not listed yet; waiting for listingDone()
     };
 
 

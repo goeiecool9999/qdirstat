@@ -205,6 +205,14 @@ namespace QDirStat
 	    { _crossFilesystems = doCross; }
 
 	/**
+	 * Set the number of worker threads that list directories while
+	 * reading, and how many directories may be listed ahead of the one
+	 * being processed.
+	 **/
+	void setReadThreads( int threads )   { _jobQueue.setThreadCount( threads ); }
+	void setReadQueueDepth( int depth )  { _jobQueue.setQueueDepth( depth ); }
+
+	/**
 	 * Notification that a child has been added.
 	 *
 	 * Directory read jobs are required to call this for each child added

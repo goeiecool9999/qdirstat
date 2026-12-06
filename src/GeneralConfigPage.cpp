@@ -76,6 +76,8 @@ void GeneralConfigPage::readSettings()
 
     _ui->crossFilesystemsCheckBox->setChecked   ( settings.value( "CrossFilesystems"    , false ).toBool() );
     _ui->useBoldForDominantCheckBox->setChecked ( settings.value( "UseBoldForDominant"  , true  ).toBool() );
+    _ui->readThreadsSpinBox->setValue	        ( settings.value( "ReadThreads"	        ,    4 ).toInt()  );
+    _ui->readQueueDepthSpinBox->setValue        ( settings.value( "ReadQueueDepth"      ,   32 ).toInt()  );
     _ui->treeUpdateIntervalSpinBox->setValue    ( settings.value( "UpdateTimerMillisec" ,   333 ).toInt()  );
     QString treeIconDir = settings.value( "TreeIconDir", ":/icons/tree-medium/" ).toString();
 
@@ -109,6 +111,8 @@ void GeneralConfigPage::writeSettings()
 
     settings.setValue( "CrossFilesystems"    , _ui->crossFilesystemsCheckBox->isChecked()   );
     settings.setValue( "UseBoldForDominant"  , _ui->useBoldForDominantCheckBox->isChecked() );
+    settings.setValue( "ReadThreads"         , _ui->readThreadsSpinBox->value()	      );
+    settings.setValue( "ReadQueueDepth"      , _ui->readQueueDepthSpinBox->value()   );
     settings.setValue( "UpdateTimerMillisec" , _ui->treeUpdateIntervalSpinBox->value()      );
 
     switch ( _ui->treeIconThemeComboBox->currentIndex() )

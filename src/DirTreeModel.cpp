@@ -72,6 +72,8 @@ void DirTreeModel::readSettings()
     settings.beginGroup( "DirectoryTree" );
 
     _tree->setCrossFilesystems( settings.value( "CrossFilesystems",   false ).toBool() );
+    _tree->setReadThreads   ( settings.value( "ReadThreads",	  4 ).toInt() );
+    _tree->setReadQueueDepth( settings.value( "ReadQueueDepth", 32 ).toInt() );
     _useBoldForDominantItems =	settings.value( "UseBoldForDominant", true  ).toBool();
     FileInfo::setIgnoreHardLinks( settings.value( "IgnoreHardLinks",	false ).toBool() );
     _treeIconDir	 = settings.value( "TreeIconDir" , ":/icons/tree-medium/" ).toString();
